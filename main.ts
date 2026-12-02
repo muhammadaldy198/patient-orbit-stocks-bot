@@ -1,24 +1,30 @@
-// Patient Orbit: slow cross-sectional momentum core with a dip-buying satellite,
-// for the four tokenized-stock pools (NVDAX, QQQX, SPYX, TSLAX) on 1-minute bars.
+// Patient Orbit: multi-horizon cross-sectional momentum core with a dip-buying
+// satellite, for the four tokenized-stock pools (NVDAX, QQQX, SPYX, TSLAX) on
+// 1-minute bars.
 //
 // Why slow: a full round trip pays roughly 30-42 bps in fee, modelled slippage and
 // pool impact, while one-minute pool moves are only a few bps and mostly stale-price
 // noise. The only moves worth paying for are the multi-hour ones, so the core ranks
-// the four assets by trailing 240-bar return every 60 bars and holds the top two
-// (40% of equity each) only while their trailing return is positive; otherwise the
-// money sits in cash, which never loses. The satellite buys a 25%-of-equity slice
-// of any asset that has fallen 2% from its trailing 240-bar high and sells it once
-// it has bounced 0.8% from the decision close, harvesting the snap-back that stale
-// DEX pools show after a fast drop. A tiny pace-keeper round trip ($20) runs only
-// if filled trades are behind the pace needed for the 20-trade guardrail, so the
-// bot never ranks below the bar for inactivity. Everything is a pure function of
-// the bars received: no clock, no randomness, no network.
+// the four assets by the average of their trailing 120- and 240-bar returns every
+// 90 bars and holds the top two (49% of equity each, just under the 50% cap) only
+// while that blended score clears 0.3% — a single-horizon ranking whipsaws on
+// whichever window just rolled, and a merely-positive score does not cover the
+// round-trip cost. Otherwise the money sits in cash, which never loses. The
+// satellite buys a 25%-of-equity slice of any asset that has fallen 2% from its
+// trailing 240-bar high and sells it once it has bounced 0.8% from the decision
+// close, harvesting the snap-back that stale DEX pools show after a fast drop.
+// Tiny pace-keeper round trips ($20) run near the end only if filled trades are
+// short of the 20-trade guardrail, so the bot never ranks below the bar for
+// inactivity. Everything is a pure function of the bars received: no clock, no
+// randomness, no network.
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
-const LOOKBACK = 240;          // bars of trailing return for the momentum ranking
-const REBALANCE_EVERY = 60;    // bars between momentum rebalances
-const CORE_WEIGHT = 0.40;      // equity fraction per core holding (cap is 50%)
+const LOOKBACK = 240;          // long horizon of the blended momentum score
+const LOOKBACK_SHORT = 120;    // short horizon of the blended momentum score
+const MIN_SCORE = 0.003;       // blended score must clear this to hold (cost cover)
+const REBALANCE_EVERY = 90;    // bars between momentum rebalances
+const CORE_WEIGHT = 0.49;      // equity fraction per core holding (cap is 50%)
 const CORE_COUNT = 2;          // how many assets the core holds
 const DIP_DROP = 0.02;         // fall from trailing high that arms a dip buy
 const DIP_BOUNCE = 0.008;      // bounce from decision close that exits a dip buy
@@ -26,6 +32,7 @@ const DIP_WEIGHT = 0.25;       // equity fraction per dip slice
 const PACE_NOTIONAL = 20_000_000n; // $20 pace-keeper slice, in micro-USDC
 const SLIPPAGE_BPS = 300;      // generous: stale pools jump, orders must still fill
 // Patience is the edge here: the pools are stale, the fees are not.
+// Two horizons agreeing is the signal; either one alone is mostly noise.
 
 const closes = new Map<string, number[]>();
 const highs = new Map<string, number[]>();
@@ -74,12 +81,13 @@ function momentumWinners(state: BarsState, seq: number): string[] {
   const scored: { symbol: string; ret: number }[] = [];
   for (const { symbol } of state.hello.symbols) {
     const cs = closes.get(symbol) ?? [];
-    if (cs.length > LOOKBACK && cs[seq - LOOKBACK] > 0) {
-      scored.push({ symbol, ret: cs[seq] / cs[seq - LOOKBACK] - 1 });
+    if (cs.length > LOOKBACK && cs[seq - LOOKBACK] > 0 && cs[seq - LOOKBACK_SHORT] > 0) {
+      const blended = ((cs[seq] / cs[seq - LOOKBACK_SHORT] - 1) + (cs[seq] / cs[seq - LOOKBACK] - 1)) / 2;
+      scored.push({ symbol, ret: blended });
     }
   }
   scored.sort((a, b) => b.ret - a.ret);
-  return scored.slice(0, CORE_COUNT).filter((x) => x.ret > 0).map((x) => x.symbol);
+  return scored.slice(0, CORE_COUNT).filter((x) => x.ret > MIN_SCORE).map((x) => x.symbol);
 }
 
 await runBars({
@@ -123,7 +131,7 @@ await runBars({
     }
     // Only near the end, and only if the 20-trade guardrail is actually at risk:
     // earlier pace trades just bleed fees into a falling tape.
-    if (seq >= 1350 && filledTrades < 20 && !pacePending) {
+    if (seq >= 1320 && filledTrades < 20 && !pacePending) {
       const calm = [...state.hello.symbols]
         .map((s) => s.symbol)
         .find((s) => !dipEntryClose.has(s) && state.close(s) !== null);
